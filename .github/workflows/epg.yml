@@ -1,0 +1,98 @@
+# Mein TV – Programm-Küche
+# Holt einmal täglich das Fernsehprogramm aus mehreren Quellen, ergänzt Fußball-Paarungen
+# und legt EINE kleine Datei (guide.json.gz) in den Online-Speicher. Die App lädt nur noch
+# diese Datei – schnell, wenig Daten, auch auf dem Fernseher.
+
+name: Programm-Küche
+
+on:
+  schedule:
+    - cron: '41 2 * * *'     # jede Nacht ca. 3:41 Uhr (deutsche Zeit, Winter)
+  workflow_dispatch:
+
+concurrency:
+  group: epg
+  cancel-in-progress: true
+
+env:
+  SUPA_URL: https://ynfreccvgigqcfibosrl.supabase.co
+  SUPA_KEY: sb_publishable_GSwEKsUWE5c9B0PwLEeGRQ_dlc-29R9
+
+jobs:
+  holen:
+    name: Programm holen (${{ matrix.site }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [web.magentatv.de, www.magenta.tv, teleboy.ch, tvheute.at]
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Werkzeug holen
+        run: |
+          git clone --depth 1 -b master https://github.com/iptv-org/epg.git epg
+          cd epg && npm install --no-audit --no-fund --loglevel=error
+      - name: Programm laden
+        continue-on-error: true
+        run: |
+          cd epg
+          mkdir -p ../out
+          timeout 30m npm run grab --- --sites=${{ matrix.site }} --days=${{ contains(matrix.site, 'magenta') && 6 || 2 }} --output=../out/${{ matrix.site }}.xml 2>&1 | tail -40 || true
+          ls -la ../out || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quelle-${{ matrix.site }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 2
+
+  kochen:
+    name: Zusammenführen und hochladen
+    needs: holen
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: quelle-*
+          path: src
+          merge-multiple: true
+      - name: Freie Programmdateien + Spielplan
+        run: |
+          mkdir -p src
+          for c in DE1 AT1 CH1; do
+            curl -sSL --max-time 300 -o "src/epgshare_$c.xml.gz" "https://epgshare01.online/epgshare01/epg_ripper_$c.xml.gz" || echo "epgshare $c fehlgeschlagen"
+          done
+          python3 tools/fixtures.py src/spielplan.json || echo '[]' > src/spielplan.json
+          ls -la src
+      - name: Kochen
+        run: |
+          # Reihenfolge = Vorrang: MagentaTV zuerst (sehr ausführlich), dann Schweiz/Österreich,
+          # zuletzt epgshare als Lückenfüller
+          python3 tools/epg_kitchen.py --out guide.json.gz --report epg-bericht.txt --fixtures src/spielplan.json \
+            src/web.magentatv.de.xml src/www.magenta.tv.xml src/teleboy.ch.xml src/tvheute.at.xml \
+            src/epgshare_DE1.xml.gz src/epgshare_AT1.xml.gz src/epgshare_CH1.xml.gz
+          cat epg-bericht.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Hochladen
+        env:
+          UPLOAD_KEY: ${{ secrets.UPLOAD_KEY }}
+        run: |
+          set -e
+          up() {
+            curl -sS --fail-with-body -X POST "$SUPA_URL/storage/v1/object/app/$2" \
+              -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY" \
+              -H "x-upload-key: $UPLOAD_KEY" -H "x-upsert: true" -H "cache-control: max-age=$4" \
+              -H "content-type: $3" --data-binary "@$1" > /dev/null
+            echo "hochgeladen: $2"
+          }
+          # Nur eine brauchbare Datei ersetzt die alte
+          if [ "$(stat -c%s guide.json.gz)" -gt 50000 ]; then
+            up guide.json.gz guide.json.gz application/gzip 600
+          else
+            echo "::warning::Ergebnis zu klein – alte Programmdatei bleibt"
+          fi
+          up epg-bericht.txt epg-bericht.txt 'text/plain; charset=utf-8' 60
